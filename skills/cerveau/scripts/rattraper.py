@@ -17,11 +17,17 @@ Réglages (variables d'environnement, facultatives) :
   CERVEAU                       chemin du cerveau (sinon lu dans les règles globales)
   CERVEAU_RATTRAPAGE_MODELE     modèle Ollama (défaut gemma4:12b)
   OLLAMA_HOST                   adresse d'Ollama (défaut http://127.0.0.1:11434)
+  LOURD                         file d'attente partagée de la carte graphique (skill `lourd`, si présent :
+                                défaut ~/.agents/skills/lourd/scripts/lourd.py). Le tri local y fait la
+                                queue ; en fin de session, si la carte est occupée, il est remis à plus tard.
 """
+import contextlib
+import importlib.util
 import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -158,6 +164,43 @@ def verrou():
         return None
 
 
+@contextlib.contextmanager
+def place_gpu(quoi, attente):
+    """Fait la queue dans la file `lourd` si elle existe sur ce poste (sinon ne fait rien).
+    Donne True si on a la place (ou s'il n'y a pas de file), False si elle est restée occupée."""
+    chemin = Path(os.environ.get("LOURD") or HOME / ".agents" / "skills" / "lourd" / "scripts" / "lourd.py")
+    if not chemin.exists():
+        yield True
+        return
+    try:
+        spec = importlib.util.spec_from_file_location("lourd", chemin)
+        lourd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lourd)
+        info = lourd.obtenir("gemma", quoi, attente)
+    except Exception as e:  # une file cassée ne doit pas bloquer le tri
+        print(f"file lourd ignorée ({e})", file=sys.stderr)
+        yield True
+        return
+    if not info:
+        yield False
+        return
+    stop = threading.Event()
+
+    def pouls():
+        while not stop.wait(lourd.POULS):
+            d = lourd.lire(lourd.VERROU)
+            if d and d.get("jeton") == info["jeton"]:
+                d["pouls"] = time.time()
+                lourd.ecrire(lourd.VERROU, d)
+
+    threading.Thread(target=pouls, daemon=True).start()
+    try:
+        yield True
+    finally:
+        stop.set()
+        lourd.rendre_verrou(jeton=info["jeton"])
+
+
 def trier(depuis, maximum, auto=False, fichier=None):
     brain = cerveau()
     if not brain:
@@ -171,7 +214,15 @@ def trier(depuis, maximum, auto=False, fichier=None):
         print("un tri est déjà en cours", file=sys.stderr)
         return
     try:
-        _trier(brain, depuis, maximum, local, lent, fichier)
+        if not local:
+            _trier(brain, depuis, maximum, local, lent, fichier)
+        else:
+            # fin de session : on ne fait pas la queue, la conversation sera triée au prochain passage
+            with place_gpu("tri des conversations", 0 if auto else 2 * 3600) as ok:
+                if ok:
+                    _trier(brain, depuis, maximum, local, lent, fichier)
+                else:
+                    print("carte graphique occupée : tri remis à plus tard", file=sys.stderr)
     finally:
         v.unlink(missing_ok=True)
         ETAT.with_name("rattrapage.avancement").unlink(missing_ok=True)
@@ -266,6 +317,16 @@ def consolider():
             lignes = [f"[{e['date'][:10]}] " + x for k in ("a_retenir", "idees") for x in (n.get(k) or []) if x]
             if lignes:
                 par_note.setdefault(cible, []).extend(lignes)
+    with place_gpu("consolidation des notes", 2 * 3600) as ok:
+        if not ok:
+            sys.exit("carte graphique occupée trop longtemps : relance « consolider » plus tard")
+        resultat = _consolider(brain, par_note)
+    sortie = ETAT.with_name("rattrapage-consolide.json")
+    sortie.write_text(json.dumps(resultat, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(json.dumps(resultat, ensure_ascii=False, indent=1))
+
+
+def _consolider(brain, par_note):
     resultat = {}
     for cible, lignes in par_note.items():
         if cible == "a-trier":
@@ -289,9 +350,7 @@ def consolider():
             for k in garde:
                 garde[k] += [x for x in (r.get(k) or []) if isinstance(x, str) and x.strip()]
         resultat[cible] = garde
-    sortie = ETAT.with_name("rattrapage-consolide.json")
-    sortie.write_text(json.dumps(resultat, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(json.dumps(resultat, ensure_ascii=False, indent=1))
+    return resultat
 
 
 def consigne_consolider(cible, actuelle, lignes):
